@@ -361,9 +361,17 @@ const $ = id => document.getElementById(id);
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, s => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[s]));
 const formatDateStr = dateString => {
   if(!dateString) return "";
-  const d = new Date(dateString);
-  if(isNaN(d.getTime())) return dateString;
+  const str = String(dateString).trim();
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const isoMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if(isoMatch) {
+    const y = Number(isoMatch[1]), m = Number(isoMatch[2]), day = Number(isoMatch[3]);
+    if(m >= 1 && m <= 12 && day >= 1 && day <= 31) {
+      return day + " " + months[m - 1] + " " + y;
+    }
+  }
+  const d = new Date(str);
+  if(isNaN(d.getTime())) return dateString;
   return d.getDate() + " " + months[d.getMonth()] + " " + d.getFullYear();
 };
 const imageToDataUrl = (file, cb) => {
@@ -627,15 +635,87 @@ $("imageFolderUpload").addEventListener("change", (e) => {
   }
 });
 
-function parseExcelDate(val) {
-  if (!val) return "";
-  if (!isNaN(val)) {
-    const d = new Date(Math.round((val - 25569) * 86400 * 1000));
-    return d.toISOString().split('T')[0];
+function parseExcelDate(val, isDate1904 = false) {
+  if (val === null || val === undefined || val === "") return "";
+
+  const pad = n => String(n).padStart(2, "0");
+  const formatISO = (y, m, d) => {
+    const year = y < 100 ? (y >= 70 ? 1900 + y : 2000 + y) : y;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return "";
+    return `${year}-${pad(m)}-${pad(d)}`;
+  };
+
+  // 1. Excel serial date number (exact, timezone-independent)
+  if (typeof val === "number" && !isNaN(val)) {
+    if (typeof XLSX !== "undefined" && XLSX.SSF && XLSX.SSF.parse_date_code) {
+      const parsed = XLSX.SSF.parse_date_code(val, { date1904: isDate1904 });
+      if (parsed && parsed.y && parsed.m && parsed.d) {
+        return formatISO(parsed.y, parsed.m, parsed.d);
+      }
+    }
+    const baseUtc = isDate1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
+    const utcDate = new Date(baseUtc + Math.round(val) * 86400000);
+    return formatISO(utcDate.getUTCFullYear(), utcDate.getUTCMonth() + 1, utcDate.getUTCDate());
   }
-  const d = new Date(val);
-  if (!isNaN(d.getTime())) return d.toISOString().split('T')[0];
-  return val;
+
+  // 2. Native JS Date object (use local components, never toISOString)
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return formatISO(val.getFullYear(), val.getMonth() + 1, val.getDate());
+  }
+
+  const str = String(val).trim();
+  if (!str) return "";
+
+  // Numeric string representing an Excel serial date
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (num > 20000 && num < 100000) {
+      return parseExcelDate(num, isDate1904);
+    }
+  }
+
+  // 3. ISO format: YYYY-MM-DD or YYYY/MM/DD
+  let m = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s].*)?$/);
+  if (m) {
+    return formatISO(Number(m[1]), Number(m[2]), Number(m[3])) || str;
+  }
+
+  // 4. Named month formats: "03-Aug-26", "3 Aug 2026", "Aug 03, 2026"
+  const monthMap = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
+    apr: 4, april: 4, may: 5, jun: 6, june: 6,
+    jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+  };
+
+  m = str.match(/^(\d{1,2})[\s\-/.]+([A-Za-z]+)[\s\-/.,]+(\d{2,4})$/);
+  if (m && monthMap[m[2].toLowerCase()]) {
+    return formatISO(Number(m[3]), monthMap[m[2].toLowerCase()], Number(m[1])) || str;
+  }
+
+  m = str.match(/^([A-Za-z]+)[\s\-/.]+(\d{1,2})(?:st|nd|rd|th)?[\s\-/.,]+(\d{2,4})$/);
+  if (m && monthMap[m[1].toLowerCase()]) {
+    return formatISO(Number(m[3]), monthMap[m[1].toLowerCase()], Number(m[2])) || str;
+  }
+
+  // 5. Numeric DD/MM/YYYY, DD-MM-YYYY, DD.MM.YY (DD/MM priority; swaps only if 2nd part > 12)
+  m = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  if (m) {
+    const p1 = Number(m[1]), p2 = Number(m[2]), y = Number(m[3]);
+    let day = p1, month = p2;
+    if (p2 > 12 && p1 <= 12) {
+      month = p1;
+      day = p2;
+    }
+    return formatISO(y, month, day) || str;
+  }
+
+  // 6. Fallback: use local date parts instead of toISOString() to prevent UTC day-shift
+  const fallback = new Date(str);
+  if (!isNaN(fallback.getTime())) {
+    return formatISO(fallback.getFullYear(), fallback.getMonth() + 1, fallback.getDate());
+  }
+  return str;
 }
 
 $("importExcelBtn").addEventListener("click", () => $("excelUpload").click());
@@ -649,13 +729,23 @@ $("excelUpload").addEventListener("change", async (e) => {
       const workbook = XLSX.read(data, {type: 'array'});
       const firstSheetName = workbook.SheetNames[0];
       const worksheet = workbook.Sheets[firstSheetName];
+      const isDate1904 = !!(workbook.Workbook && workbook.Workbook.WBProps && workbook.Workbook.WBProps.date1904);
       const json = XLSX.utils.sheet_to_json(worksheet, {defval: "", raw: false});
+      const rawJson = XLSX.utils.sheet_to_json(worksheet, {defval: "", raw: true});
       
-      json.forEach(row => {
+      json.forEach((row, rowIdx) => {
+        const rawRow = rawJson[rowIdx] || row;
         const getVal = (...keys) => {
           for (const key of keys) {
             const found = Object.keys(row).find(k => k.toLowerCase().trim() === key.toLowerCase().trim());
             if (found) return String(row[found]).trim();
+          }
+          return "";
+        };
+        const getRawVal = (...keys) => {
+          for (const key of keys) {
+            const found = Object.keys(rawRow).find(k => k.toLowerCase().trim() === key.toLowerCase().trim());
+            if (found !== undefined && rawRow[found] !== "") return rawRow[found];
           }
           return "";
         };
@@ -676,7 +766,7 @@ $("excelUpload").addEventListener("change", async (e) => {
             name: name,
             role: getVal("designation", "role", "title", "job title", "position"),
             dept: getVal("department", "dept"),
-            doj: parseExcelDate(getVal("doj", "date of joining", "joining date", "join date")),
+            doj: parseExcelDate(getRawVal("doj", "date of joining", "joining date", "join date"), isDate1904),
             rm: getVal("rm", "reporting manager", "manager", "reports to"),
             exp: getVal("exp", "experience", "total experience", "work experience"),
             loc: getVal("location", "loc", "base", "city", "base location"),
